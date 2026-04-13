@@ -87,3 +87,12 @@ html, body, #root {
 .animate-spin {
   animation: spin 1s linear infinite;
 }
+
+/* Drag and drop styles */
+.file-item[draggable="true"] {
+  user-select: none;
+}
+
+.file-item.drag-over {
+  @apply bg-primary/20;
+}

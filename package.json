@@ -1,6 +1,6 @@
 {
   "name": "@ihasq/files",
-  "version": "1.0.5",
+  "version": "1.0.8",
   "description": "Encrypted file explorer for VPS SSH access",
   "type": "module",
   "bin": {
