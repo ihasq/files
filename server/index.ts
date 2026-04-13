@@ -38,6 +38,12 @@ interface ClientSession {
 const sessions = new Map<string, ClientSession>()
 const serverKeyPair = nacl.box.keyPair()
 
+interface StreamToken {
+  path: string
+  expires: number
+}
+const streamTokens = new Map<string, StreamToken>()
+
 function computeSharedKey(clientPublicKey: Uint8Array): Uint8Array {
   return nacl.box.before(clientPublicKey, serverKeyPair.secretKey)
 }
@@ -117,11 +123,29 @@ function getSession(clientPublicKey: string): ClientSession | null {
 }
 
 function normalizePath(requestedPath: string): string {
-  const normalized = path.normalize(requestedPath)
-  if (normalized.startsWith('..') || normalized.includes('/../')) {
+  // Convert forward slashes to platform-specific separator
+  const platformPath = requestedPath.replace(/\//g, path.sep)
+  const normalized = path.normalize(platformPath)
+
+  // Security check: prevent path traversal
+  if (normalized.includes('..')) {
     throw new Error('Invalid path')
   }
+
+  // Handle root path
+  if (requestedPath === '/' || requestedPath === '') {
+    return process.platform === 'win32' ? process.cwd().split(path.sep)[0] + path.sep : '/'
+  }
+
   return normalized
+}
+
+// Convert platform path to URL-friendly path (always forward slashes)
+function toUrlPath(platformPath: string): string {
+  if (process.platform === 'win32') {
+    return platformPath.replace(/\\/g, '/')
+  }
+  return platformPath
 }
 
 async function copyRecursive(src: string, dest: string): Promise<void> {
@@ -217,7 +241,7 @@ async function handleRequest(
             const stats = await stat(fullPath)
             return {
               name: entry.name,
-              path: fullPath,
+              path: toUrlPath(fullPath),
               isDirectory: entry.isDirectory(),
               size: stats.size,
               mtime: stats.mtimeMs,
@@ -226,7 +250,7 @@ async function handleRequest(
           })
         )
 
-        await sendResponse(res, { success: true, data: { files, path: normalizedPath } }, session.sharedKey)
+        await sendResponse(res, { success: true, data: { files, path: toUrlPath(normalizedPath) } }, session.sharedKey)
         return
       }
 
@@ -331,7 +355,7 @@ async function handleRequest(
             success: true,
             data: {
               name: path.basename(normalizedPath),
-              path: normalizedPath,
+              path: toUrlPath(normalizedPath),
               isDirectory: stats.isDirectory(),
               size: stats.size,
               mtime: stats.mtimeMs,
@@ -386,8 +410,121 @@ async function handleRequest(
         return
       }
 
+      // Generate streaming token for video playback
+      if (url.pathname === '/api/stream-token') {
+        const decrypted = decryptString(encryptedData, session.sharedKey)!
+        const { path: requestedPath } = JSON.parse(decrypted)
+        const normalizedPath = normalizePath(requestedPath)
+
+        // Create a time-limited token
+        const tokenData = {
+          path: normalizedPath,
+          expires: Date.now() + 3600000, // 1 hour
+        }
+        const token = encodeBase64(new TextEncoder().encode(JSON.stringify(tokenData)))
+
+        streamTokens.set(token, tokenData)
+
+        await sendResponse(res, { success: true, data: { token } }, session.sharedKey)
+        return
+      }
+
       res.statusCode = 404
       await sendResponse(res, { success: false, error: 'Not found' }, session.sharedKey)
+      return
+    }
+
+    // Handle video streaming with token
+    if (url.pathname.startsWith('/stream/')) {
+      const token = url.pathname.slice(8) // Remove '/stream/'
+      const tokenData = streamTokens.get(token)
+
+      if (!tokenData || Date.now() > tokenData.expires) {
+        if (tokenData) streamTokens.delete(token)
+        res.statusCode = 401
+        res.end('Token expired or invalid')
+        return
+      }
+
+      const filePath = tokenData.path
+      const fileStat = await stat(filePath)
+      const fileSize = fileStat.size
+      const ext = path.extname(filePath).toLowerCase()
+
+      const mediaMimeTypes: Record<string, string> = {
+        '.mp4': 'video/mp4',
+        '.webm': 'video/webm',
+        '.ogv': 'video/ogg',
+        '.mov': 'video/quicktime',
+        '.avi': 'video/x-msvideo',
+        '.mkv': 'video/x-matroska',
+        '.m4v': 'video/x-m4v',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.flac': 'audio/flac',
+        '.aac': 'audio/aac',
+        '.m4a': 'audio/mp4',
+        '.ogg': 'audio/ogg',
+        '.oga': 'audio/ogg',
+      }
+
+      const mimeType = mediaMimeTypes[ext] || 'application/octet-stream'
+
+      // Handle Range requests for seeking
+      const range = req.headers.range
+
+      if (range) {
+        const parts = range.replace(/bytes=/, '').split('-')
+        const start = parseInt(parts[0], 10)
+        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1
+        const chunkSize = end - start + 1
+
+        res.statusCode = 206
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`)
+        res.setHeader('Accept-Ranges', 'bytes')
+        res.setHeader('Content-Length', chunkSize)
+        res.setHeader('Content-Type', mimeType)
+
+        const stream = createReadStream(filePath, { start, end })
+        stream.pipe(res)
+      } else {
+        res.setHeader('Content-Length', fileSize)
+        res.setHeader('Content-Type', mimeType)
+        res.setHeader('Accept-Ranges', 'bytes')
+
+        createReadStream(filePath).pipe(res)
+      }
+      return
+    }
+
+    // Handle HLS playlist generation for videos
+    if (url.pathname.startsWith('/hls/') && url.pathname.endsWith('.m3u8')) {
+      const token = url.pathname.slice(5, -5) // Remove '/hls/' and '.m3u8'
+      const tokenData = streamTokens.get(token)
+
+      if (!tokenData || Date.now() > tokenData.expires) {
+        if (tokenData) streamTokens.delete(token)
+        res.statusCode = 401
+        res.end('Token expired or invalid')
+        return
+      }
+
+      const fileStat = await stat(tokenData.path)
+      const duration = 0 // We don't know actual duration without ffprobe
+      const segmentDuration = 10
+
+      // Generate a simple HLS playlist that references the stream endpoint
+      // This allows seeking via HLS protocol
+      const playlist = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:${segmentDuration}
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:${segmentDuration},
+/stream/${token}
+#EXT-X-ENDLIST`
+
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl')
+      res.end(playlist)
       return
     }
 
@@ -442,6 +579,12 @@ setInterval(() => {
   for (const [key, session] of sessions) {
     if (now - session.lastAccess > timeout) {
       sessions.delete(key)
+    }
+  }
+  // Clean up expired stream tokens
+  for (const [token, data] of streamTokens) {
+    if (now > data.expires) {
+      streamTokens.delete(token)
     }
   }
 }, 60 * 1000)

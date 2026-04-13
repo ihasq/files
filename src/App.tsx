@@ -1,22 +1,18 @@
 import { useState, useEffect } from 'react'
-import { createPortal } from 'react-dom'
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, useLocation, useSearchParams } from 'react-router-dom'
 import { FileExplorer } from '@/components/FileExplorer'
 import { EditorWindow } from '@/components/EditorWindow'
 import { MediaViewer } from '@/components/MediaViewer'
 import { api } from '@/lib/api'
 
-interface OpenWindow {
-  id: string
-  type: 'editor' | 'media'
-  path: string
-  name: string
-}
-
 function AppContent() {
-  const [windows, setWindows] = useState<OpenWindow[]>([])
+  const location = useLocation()
+  const [searchParams] = useSearchParams()
   const [initialized, setInitialized] = useState(false)
   const [initError, setInitError] = useState<string | null>(null)
+
+  const currentPath = decodeURIComponent(location.pathname) || '/'
+  const launchMode = searchParams.get('launch')
 
   useEffect(() => {
     api.initialize()
@@ -25,46 +21,13 @@ function AppContent() {
   }, [])
 
   const openEditor = (path: string, name: string) => {
-    const existing = windows.find(w => w.path === path && w.type === 'editor')
-    if (existing) {
-      focusWindow(existing.id)
-      return
-    }
-
-    const id = `editor-${Date.now()}`
-    const newWindow = window.open('', id, 'width=900,height=700')
-    if (!newWindow) {
-      alert('Please allow popups for this site')
-      return
-    }
-
-    setWindows(prev => [...prev, { id, type: 'editor', path, name }])
+    const url = `${encodeURIComponent(path).replace(/%2F/g, '/')}?launch=editor`
+    window.open(url, `editor-${path}`, 'width=900,height=700')
   }
 
   const openMedia = (path: string, name: string) => {
-    const existing = windows.find(w => w.path === path && w.type === 'media')
-    if (existing) {
-      focusWindow(existing.id)
-      return
-    }
-
-    const id = `media-${Date.now()}`
-    const newWindow = window.open('', id, 'width=900,height=700')
-    if (!newWindow) {
-      alert('Please allow popups for this site')
-      return
-    }
-
-    setWindows(prev => [...prev, { id, type: 'media', path, name }])
-  }
-
-  const focusWindow = (id: string) => {
-    const win = window.open('', id)
-    win?.focus()
-  }
-
-  const closeWindow = (id: string) => {
-    setWindows(prev => prev.filter(w => w.id !== id))
+    const url = `${encodeURIComponent(path).replace(/%2F/g, '/')}?launch=media`
+    window.open(url, `media-${path}`, 'width=900,height=700')
   }
 
   if (initError) {
@@ -95,92 +58,33 @@ function AppContent() {
     )
   }
 
+  // launch=editor: Open editor for the file at current path
+  if (launchMode === 'editor') {
+    const fileName = currentPath.split('/').pop() || 'Untitled'
+    return <EditorWindow path={currentPath} name={fileName} />
+  }
+
+  // launch=media: Open media viewer for the file at current path
+  if (launchMode === 'media') {
+    const fileName = currentPath.split('/').pop() || 'Media'
+    return <MediaViewer path={currentPath} name={fileName} />
+  }
+
+  // Default: File explorer
   return (
-    <>
-      <Routes>
-        <Route
-          path="*"
-          element={
-            <FileExplorer
-              onOpenEditor={openEditor}
-              onOpenMedia={openMedia}
-            />
-          }
-        />
-      </Routes>
-
-      {windows.map(win => (
-        <WindowPortal key={win.id} windowId={win.id} onClose={() => closeWindow(win.id)}>
-          {win.type === 'editor' ? (
-            <EditorWindow
-              path={win.path}
-              name={win.name}
-              onClose={() => closeWindow(win.id)}
-            />
-          ) : (
-            <MediaViewer
-              path={win.path}
-              name={win.name}
-              onClose={() => closeWindow(win.id)}
-            />
-          )}
-        </WindowPortal>
-      ))}
-    </>
+    <FileExplorer
+      onOpenEditor={openEditor}
+      onOpenMedia={openMedia}
+    />
   )
-}
-
-interface WindowPortalProps {
-  windowId: string
-  onClose: () => void
-  children: React.ReactNode
-}
-
-function WindowPortal({ windowId, onClose, children }: WindowPortalProps) {
-  const [container, setContainer] = useState<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    const externalWindow = window.open('', windowId)
-    if (!externalWindow) {
-      onClose()
-      return
-    }
-
-    externalWindow.document.title = 'Files'
-    externalWindow.document.body.innerHTML = ''
-    externalWindow.document.body.style.margin = '0'
-    externalWindow.document.body.style.padding = '0'
-    externalWindow.document.body.style.height = '100vh'
-    externalWindow.document.body.style.overflow = 'hidden'
-
-    const styleSheets = document.querySelectorAll('link[rel="stylesheet"], style')
-    styleSheets.forEach(sheet => {
-      const clone = sheet.cloneNode(true)
-      externalWindow.document.head.appendChild(clone)
-    })
-
-    const div = externalWindow.document.createElement('div')
-    div.style.height = '100%'
-    externalWindow.document.body.appendChild(div)
-
-    externalWindow.addEventListener('beforeunload', onClose)
-
-    setContainer(div)
-
-    return () => {
-      externalWindow.removeEventListener('beforeunload', onClose)
-    }
-  }, [windowId, onClose])
-
-  if (!container) return null
-
-  return createPortal(children, container)
 }
 
 export default function App() {
   return (
     <BrowserRouter>
-      <AppContent />
+      <Routes>
+        <Route path="*" element={<AppContent />} />
+      </Routes>
     </BrowserRouter>
   )
 }

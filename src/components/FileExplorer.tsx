@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, useRef } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { api } from '@/lib/api'
 import type { FileEntry, ClipboardState } from '@/lib/types'
-import { formatBytes, formatDate, isCodeFile, isMediaFile, cn } from '@/lib/utils'
+import { formatBytes, formatDate, isMediaFile, cn } from '@/lib/utils'
 import { FileIcon } from './FileIcon'
 import { PropertiesDialog } from './PropertiesDialog'
 import { Sidebar } from './Sidebar'
@@ -18,6 +18,8 @@ import {
 } from '@/components/ui/context-menu'
 import {
   ChevronRight,
+  ChevronUp,
+  ChevronDown,
   Home,
   RefreshCw,
   Upload,
@@ -40,6 +42,8 @@ import {
 } from 'lucide-react'
 
 type ViewMode = 'list' | 'grid'
+type SortKey = 'name' | 'size' | 'mtime'
+type SortOrder = 'asc' | 'desc'
 
 interface FileExplorerProps {
   onOpenEditor: (path: string, name: string) => void
@@ -66,6 +70,8 @@ export function FileExplorer({ onOpenEditor, onOpenMedia }: FileExplorerProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('list')
   const [zoom, setZoom] = useState(100)
   const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sortKey, setSortKey] = useState<SortKey>('name')
+  const [sortOrder, setSortOrder] = useState<SortOrder>('asc')
   const [favorites, setFavorites] = useState<string[]>(() => {
     const saved = localStorage.getItem('files-favorites')
     return saved ? JSON.parse(saved) : []
@@ -79,6 +85,30 @@ export function FileExplorer({ onOpenEditor, onOpenMedia }: FileExplorerProps) {
     localStorage.setItem('files-favorites', JSON.stringify(favorites))
   }, [favorites])
 
+  const sortFiles = useCallback((fileList: FileEntry[]) => {
+    return [...fileList].sort((a, b) => {
+      // Directories always come first
+      if (a.isDirectory !== b.isDirectory) {
+        return a.isDirectory ? -1 : 1
+      }
+
+      let cmp = 0
+      switch (sortKey) {
+        case 'name':
+          cmp = a.name.localeCompare(b.name)
+          break
+        case 'size':
+          cmp = a.size - b.size
+          break
+        case 'mtime':
+          cmp = a.mtime - b.mtime
+          break
+      }
+
+      return sortOrder === 'asc' ? cmp : -cmp
+    })
+  }, [sortKey, sortOrder])
+
   const loadDirectory = useCallback(async () => {
     setLoading(true)
     setError(null)
@@ -86,23 +116,40 @@ export function FileExplorer({ onOpenEditor, onOpenMedia }: FileExplorerProps) {
 
     try {
       const result = await api.list(currentPath)
-      const sorted = [...result.files].sort((a, b) => {
-        if (a.isDirectory !== b.isDirectory) {
-          return a.isDirectory ? -1 : 1
-        }
-        return a.name.localeCompare(b.name)
-      })
-      setFiles(sorted)
+      setFiles(sortFiles(result.files))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load directory')
     } finally {
       setLoading(false)
     }
-  }, [currentPath])
+  }, [currentPath, sortFiles])
 
   useEffect(() => {
     loadDirectory()
   }, [loadDirectory])
+
+  // Re-sort when sort settings change
+  useEffect(() => {
+    if (files.length > 0) {
+      setFiles(sortFiles(files))
+    }
+  }, [sortKey, sortOrder])
+
+  const handleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc')
+    } else {
+      setSortKey(key)
+      setSortOrder('asc')
+    }
+  }
+
+  const SortIndicator = ({ columnKey }: { columnKey: SortKey }) => {
+    if (sortKey !== columnKey) return null
+    return sortOrder === 'asc'
+      ? <ChevronUp className="h-3 w-3 inline ml-1" />
+      : <ChevronDown className="h-3 w-3 inline ml-1" />
+  }
 
   const navigateTo = (path: string) => {
     navigate(encodeURIComponent(path).replace(/%2F/g, '/'))
@@ -136,6 +183,8 @@ export function FileExplorer({ onOpenEditor, onOpenMedia }: FileExplorerProps) {
       navigateTo(file.path)
     } else if (isMediaFile(file.name)) {
       onOpenMedia(file.path, file.name)
+    } else {
+      onOpenEditor(file.path, file.name)
     }
   }
 
@@ -313,15 +362,14 @@ export function FileExplorer({ onOpenEditor, onOpenMedia }: FileExplorerProps) {
         </ContextMenuItem>
       ) : (
         <>
-          {isCodeFile(file.name) && (
+          {isMediaFile(file.name) ? (
+            <ContextMenuItem onClick={() => onOpenMedia(file.path, file.name)}>
+              Open
+            </ContextMenuItem>
+          ) : (
             <ContextMenuItem onClick={() => onOpenEditor(file.path, file.name)}>
               <FileEdit className="h-4 w-4 mr-2" />
               Edit
-            </ContextMenuItem>
-          )}
-          {isMediaFile(file.name) && (
-            <ContextMenuItem onClick={() => onOpenMedia(file.path, file.name)}>
-              Open
             </ContextMenuItem>
           )}
         </>
@@ -390,9 +438,24 @@ export function FileExplorer({ onOpenEditor, onOpenMedia }: FileExplorerProps) {
     <table className="w-full" style={{ fontSize: `${fontSize}px` }}>
       <thead>
         <tr className="border-b text-left text-muted-foreground">
-          <th className="p-2 font-medium">Name</th>
-          <th className="p-2 font-medium w-24">Size</th>
-          <th className="p-2 font-medium w-40">Modified</th>
+          <th
+            className="p-2 font-medium cursor-pointer hover:text-foreground select-none"
+            onClick={() => handleSort('name')}
+          >
+            Name <SortIndicator columnKey="name" />
+          </th>
+          <th
+            className="p-2 font-medium w-24 cursor-pointer hover:text-foreground select-none"
+            onClick={() => handleSort('size')}
+          >
+            Size <SortIndicator columnKey="size" />
+          </th>
+          <th
+            className="p-2 font-medium w-40 cursor-pointer hover:text-foreground select-none"
+            onClick={() => handleSort('mtime')}
+          >
+            Modified <SortIndicator columnKey="mtime" />
+          </th>
         </tr>
       </thead>
       <tbody>

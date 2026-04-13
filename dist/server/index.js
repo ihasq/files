@@ -24,6 +24,7 @@ var copyFile = promisify(fs.copyFile);
 var rm = promisify(fs.rm);
 var sessions = /* @__PURE__ */ new Map();
 var serverKeyPair = nacl.box.keyPair();
+var streamTokens = /* @__PURE__ */ new Map();
 function computeSharedKey(clientPublicKey) {
   return nacl.box.before(clientPublicKey, serverKeyPair.secretKey);
 }
@@ -79,11 +80,21 @@ async function sendBinaryResponse(res, data, sharedKey) {
   res.end(compressed);
 }
 function normalizePath(requestedPath) {
-  const normalized = path.normalize(requestedPath);
-  if (normalized.startsWith("..") || normalized.includes("/../")) {
+  const platformPath = requestedPath.replace(/\//g, path.sep);
+  const normalized = path.normalize(platformPath);
+  if (normalized.includes("..")) {
     throw new Error("Invalid path");
   }
+  if (requestedPath === "/" || requestedPath === "") {
+    return process.platform === "win32" ? process.cwd().split(path.sep)[0] + path.sep : "/";
+  }
   return normalized;
+}
+function toUrlPath(platformPath) {
+  if (process.platform === "win32") {
+    return platformPath.replace(/\\/g, "/");
+  }
+  return platformPath;
 }
 async function copyRecursive(src, dest) {
   const stats = await stat(src);
@@ -159,7 +170,7 @@ async function handleRequest(req, res) {
             const stats = await stat(fullPath);
             return {
               name: entry.name,
-              path: fullPath,
+              path: toUrlPath(fullPath),
               isDirectory: entry.isDirectory(),
               size: stats.size,
               mtime: stats.mtimeMs,
@@ -167,7 +178,7 @@ async function handleRequest(req, res) {
             };
           })
         );
-        await sendResponse(res, { success: true, data: { files, path: normalizedPath } }, session.sharedKey);
+        await sendResponse(res, { success: true, data: { files, path: toUrlPath(normalizedPath) } }, session.sharedKey);
         return;
       }
       if (url.pathname === "/api/read") {
@@ -253,7 +264,7 @@ async function handleRequest(req, res) {
             success: true,
             data: {
               name: path.basename(normalizedPath),
-              path: normalizedPath,
+              path: toUrlPath(normalizedPath),
               isDirectory: stats.isDirectory(),
               size: stats.size,
               mtime: stats.mtimeMs,
@@ -300,8 +311,96 @@ async function handleRequest(req, res) {
         await sendBinaryResponse(res, new Uint8Array(fileData), session.sharedKey);
         return;
       }
+      if (url.pathname === "/api/stream-token") {
+        const decrypted = decryptString(encryptedData, session.sharedKey);
+        const { path: requestedPath } = JSON.parse(decrypted);
+        const normalizedPath = normalizePath(requestedPath);
+        const tokenData = {
+          path: normalizedPath,
+          expires: Date.now() + 36e5
+          // 1 hour
+        };
+        const token = encodeBase64(new TextEncoder().encode(JSON.stringify(tokenData)));
+        streamTokens.set(token, tokenData);
+        await sendResponse(res, { success: true, data: { token } }, session.sharedKey);
+        return;
+      }
       res.statusCode = 404;
       await sendResponse(res, { success: false, error: "Not found" }, session.sharedKey);
+      return;
+    }
+    if (url.pathname.startsWith("/stream/")) {
+      const token = url.pathname.slice(8);
+      const tokenData = streamTokens.get(token);
+      if (!tokenData || Date.now() > tokenData.expires) {
+        if (tokenData) streamTokens.delete(token);
+        res.statusCode = 401;
+        res.end("Token expired or invalid");
+        return;
+      }
+      const filePath2 = tokenData.path;
+      const fileStat = await stat(filePath2);
+      const fileSize = fileStat.size;
+      const ext2 = path.extname(filePath2).toLowerCase();
+      const mediaMimeTypes = {
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".ogv": "video/ogg",
+        ".mov": "video/quicktime",
+        ".avi": "video/x-msvideo",
+        ".mkv": "video/x-matroska",
+        ".m4v": "video/x-m4v",
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".flac": "audio/flac",
+        ".aac": "audio/aac",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".oga": "audio/ogg"
+      };
+      const mimeType = mediaMimeTypes[ext2] || "application/octet-stream";
+      const range = req.headers.range;
+      if (range) {
+        const parts = range.replace(/bytes=/, "").split("-");
+        const start = parseInt(parts[0], 10);
+        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+        const chunkSize = end - start + 1;
+        res.statusCode = 206;
+        res.setHeader("Content-Range", `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader("Accept-Ranges", "bytes");
+        res.setHeader("Content-Length", chunkSize);
+        res.setHeader("Content-Type", mimeType);
+        const stream = createReadStream(filePath2, { start, end });
+        stream.pipe(res);
+      } else {
+        res.setHeader("Content-Length", fileSize);
+        res.setHeader("Content-Type", mimeType);
+        res.setHeader("Accept-Ranges", "bytes");
+        createReadStream(filePath2).pipe(res);
+      }
+      return;
+    }
+    if (url.pathname.startsWith("/hls/") && url.pathname.endsWith(".m3u8")) {
+      const token = url.pathname.slice(5, -5);
+      const tokenData = streamTokens.get(token);
+      if (!tokenData || Date.now() > tokenData.expires) {
+        if (tokenData) streamTokens.delete(token);
+        res.statusCode = 401;
+        res.end("Token expired or invalid");
+        return;
+      }
+      const fileStat = await stat(tokenData.path);
+      const duration = 0;
+      const segmentDuration = 10;
+      const playlist = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:${segmentDuration}
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:${segmentDuration},
+/stream/${token}
+#EXT-X-ENDLIST`;
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.end(playlist);
       return;
     }
     const staticDir = path.join(__dirname, "../client");
@@ -349,6 +448,11 @@ setInterval(() => {
   for (const [key, session] of sessions) {
     if (now - session.lastAccess > timeout) {
       sessions.delete(key);
+    }
+  }
+  for (const [token, data] of streamTokens) {
+    if (now > data.expires) {
+      streamTokens.delete(token);
     }
   }
 }, 60 * 1e3);

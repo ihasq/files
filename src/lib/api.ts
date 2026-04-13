@@ -185,8 +185,16 @@ class ApiClient {
     return new Blob([decrypted])
   }
 
-  getMediaUrl(path: string): string {
-    return `/api/media?path=${encodeURIComponent(path)}&key=${encodeURIComponent(this.crypto.getPublicKey())}`
+  async getStreamToken(path: string): Promise<string> {
+    const result = await this.encryptedRequest<{ token: string }>('/api/stream-token', 'POST', { path })
+    if (!result.success || !result.data) {
+      throw new Error(result.error || 'Failed to get stream token')
+    }
+    return result.data.token
+  }
+
+  getStreamUrl(token: string): string {
+    return `/stream/${token}`
   }
 }
 
